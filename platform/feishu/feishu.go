@@ -1108,6 +1108,16 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		"reply_in_thread", p.shouldReplyInThread(rctx),
 	)
 
+	// When several platforms share this app's WebSocket, OnP2MessageReceiveV1
+	// fans this event out to every sibling. p2p messages have no allow_chat to
+	// route them to a single project, so each sibling would reply — producing
+	// the duplicate "/stop" / "/new" responses. Claim the message at the group
+	// level (after all filters pass) so exactly one platform handles it.
+	if !p.sharedGroup.claimMessage(messageID) {
+		slog.Debug(p.tag()+": message already claimed by a sibling platform sharing this app's WebSocket", "message_id", messageID)
+		return nil
+	}
+
 	// Mark this thread as bot-engaged so subsequent attachment-only messages
 	// in the same thread can pass through without re-mentioning the bot.
 	p.markThreadSessionActive(sessionKey)

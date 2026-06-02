@@ -3,6 +3,8 @@ package feishu
 import (
 	"log/slog"
 	"sync"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // sharedWSGroup tracks all Platform instances sharing the same Feishu app
@@ -13,6 +15,12 @@ import (
 type sharedWSGroup struct {
 	mu        sync.RWMutex
 	platforms []*Platform
+	// dedup deduplicates messages across the whole group. OnP2MessageReceiveV1
+	// fans every event out to all platforms sharing this app's WebSocket, so a
+	// message that passes more than one platform's filters (notably p2p/direct
+	// messages, which have no allow_chat to route them to a single project)
+	// would otherwise be handled by every sibling — one duplicate reply each.
+	dedup core.MessageDedup
 }
 
 var (
@@ -72,6 +80,20 @@ func unregisterSharedWS(p *Platform) int {
 		delete(sharedWSGroups, key)
 	}
 	return remaining
+}
+
+// claimMessage returns true if the caller is the first platform in the shared
+// group to claim messageID for processing, and false if a sibling already
+// claimed it. Callers MUST invoke this only after all per-platform filters
+// (allow_from / allow_chat / @mention) pass, so that group routing for distinct
+// chats is preserved: only platforms that would actually handle the message
+// compete for the claim, and the first one wins. A nil group (platform not in
+// any shared group) always permits processing.
+func (g *sharedWSGroup) claimMessage(messageID string) bool {
+	if g == nil {
+		return true
+	}
+	return !g.dedup.IsDuplicate(messageID)
 }
 
 // allPlatforms returns a snapshot of all platforms in the group.
