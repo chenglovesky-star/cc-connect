@@ -120,6 +120,16 @@ func newStreamPreview(cfg StreamPreviewCfg, p Platform, replyCtx any, ctx contex
 	}
 }
 
+// disable turns the stream preview into a no-op for the rest of the turn.
+// Used when another mechanism (the Feishu progress card) already owns the
+// in-place message and merges the final answer into it, so a separate
+// streaming text preview would only add a second, redundant message.
+func (sp *streamPreview) disable() {
+	sp.mu.Lock()
+	sp.degraded = true
+	sp.mu.Unlock()
+}
+
 // canPreview returns true if the platform supports message updating and is not disabled.
 func (sp *streamPreview) canPreview() bool {
 	sp.mu.Lock()

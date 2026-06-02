@@ -3535,6 +3535,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	// Card payload mode (e.g. Feishu): the progress card owns the in-place
+	// message and the final answer is merged into it, so a separate streaming
+	// text preview would only add a second, redundant message. Disable it.
+	if progressCardPayloadForTarget(state.platform, state.replyCtx) {
+		sp.disable()
+	}
 	state.mu.Unlock()
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
@@ -4480,6 +4486,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
+				if progressCardPayloadForTarget(queued.platform, queued.replyCtx) {
+					sp.disable()
+				}
 
 				// Reset streaming card state for the next turn
 				streamCard = nil
