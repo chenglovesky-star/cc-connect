@@ -913,7 +913,7 @@ func TestBuildPreviewCardJSON_ProgressPayloadUsesStructuredCard(t *testing.T) {
 	payload := core.BuildProgressCardPayloadV2([]core.ProgressCardEntry{
 		{Kind: core.ProgressEntryThinking, Text: "planning"},
 		{Kind: core.ProgressEntryToolUse, Tool: "Bash", Text: "pwd"},
-	}, false, "Codex", core.LangEnglish, core.ProgressCardStateRunning)
+	}, false, "Codex", core.LangEnglish, core.ProgressCardStateRunning, "")
 	if payload == "" {
 		t.Fatal("BuildProgressCardPayload returned empty payload")
 	}

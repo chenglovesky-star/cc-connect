@@ -754,7 +754,7 @@ func TestSendPreviewStart_ProgressPayloadUsesEmbed(t *testing.T) {
 	progress := core.BuildProgressCardPayloadV2([]core.ProgressCardEntry{
 		{Kind: core.ProgressEntryThinking, Text: "planning"},
 		{Kind: core.ProgressEntryToolUse, Tool: "Bash", Text: "pwd"},
-	}, false, "Codex", core.LangEnglish, core.ProgressCardStateRunning)
+	}, false, "Codex", core.LangEnglish, core.ProgressCardStateRunning, "")
 	if progress == "" {
 		t.Fatal("BuildProgressCardPayloadV2() returned empty payload")
 	}
@@ -865,7 +865,7 @@ func TestUpdateMessage_ProgressPayloadUsesEmbed(t *testing.T) {
 	exitCode := 0
 	progress := core.BuildProgressCardPayloadV2([]core.ProgressCardEntry{
 		{Kind: core.ProgressEntryToolResult, Tool: "Bash", Text: "hi", Status: "completed", ExitCode: &exitCode},
-	}, false, "Codex", core.LangEnglish, core.ProgressCardStateCompleted)
+	}, false, "Codex", core.LangEnglish, core.ProgressCardStateCompleted, "")
 	if progress == "" {
 		t.Fatal("BuildProgressCardPayloadV2() returned empty payload")
 	}

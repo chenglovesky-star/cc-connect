@@ -63,6 +63,11 @@ type ProgressCardPayload struct {
 	Entries   []string            `json:"entries,omitempty"` // legacy fallback
 	Items     []ProgressCardEntry `json:"items,omitempty"`   // ordered typed events
 	Truncated bool                `json:"truncated"`
+	// Answer carries the final reply text so platforms that support it can merge
+	// the progress entries and the final answer into a single card (process
+	// collapsed, answer shown as the body). Empty during streaming; set when the
+	// turn completes. Platforms that don't support merging ignore it.
+	Answer string `json:"answer,omitempty"`
 }
 
 // BuildProgressCardPayload encodes progress entries into a transport string.
@@ -90,7 +95,9 @@ func BuildProgressCardPayload(entries []string, truncated bool) string {
 }
 
 // BuildProgressCardPayloadV2 encodes ordered typed progress events.
-func BuildProgressCardPayloadV2(items []ProgressCardEntry, truncated bool, agent string, lang Language, state ProgressCardState) string {
+// answer is the final reply text to merge into the card when the turn completes;
+// pass "" while streaming or when the platform does not merge.
+func BuildProgressCardPayloadV2(items []ProgressCardEntry, truncated bool, agent string, lang Language, state ProgressCardState, answer string) string {
 	cleaned := make([]ProgressCardEntry, 0, len(items))
 	for _, item := range items {
 		text := strings.TrimSpace(item.Text)
@@ -123,6 +130,7 @@ func BuildProgressCardPayloadV2(items []ProgressCardEntry, truncated bool, agent
 		State:     state,
 		Items:     cleaned,
 		Truncated: truncated,
+		Answer:    strings.TrimSpace(answer),
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -225,6 +233,7 @@ type compactProgressWriter struct {
 	agentName  string
 	lang       Language
 	truncated  bool
+	answer     string // final reply merged into the card on completion (empty while streaming)
 	lastSent   string
 	maxEntries int
 
@@ -425,7 +434,7 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		}
 		w.truncated = truncated
 		if w.usePayload {
-			w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
+			w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state, "")
 			if w.content == "" {
 				slog.Warn("progress writer: failed to build structured payload", "platform", w.platform.Name())
 				w.failed = true
@@ -494,32 +503,73 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 	return true
 }
 
+// progressCardAnswerMaxBytes bounds how large a final answer may be before we
+// refuse to inline it into the progress card. Feishu interactive cards have a
+// total JSON size limit (~30KB); the progress entries and card scaffolding also
+// consume budget, so we reserve a conservative slice for the answer. Beyond this
+// the answer is sent as a separate message instead (see FinalizeWithAnswer).
+const progressCardAnswerMaxBytes = 12000
+
 // Finalize updates card progress state (running/completed/failed) without
-// appending a new progress entry.
+// appending a new progress entry or a final answer.
 func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
+	return w.finalize(state, "")
+}
+
+// FinalizeWithAnswer finalizes the card and merges the final reply text into it
+// so the progress entries and the answer live in one card (process collapsed,
+// answer as the body). It returns true only when the answer was merged into the
+// card — letting the caller skip sending a separate reply message. It returns
+// false (finalizing the card WITHOUT an inline answer) when merging is
+// unavailable (platform does not use the structured payload) or the answer is
+// empty or too large to fit a card safely; the caller should then deliver the
+// answer as its own message.
+func (w *compactProgressWriter) FinalizeWithAnswer(state ProgressCardState, answer string) bool {
+	if !w.enabled || w.failed || w.style != progressStyleCard || !w.usePayload || w.handle == nil {
+		return false
+	}
+	answer = strings.TrimSpace(answer)
+	if answer == "" || len(answer) > progressCardAnswerMaxBytes {
+		// Cannot inline: finalize the card without an answer (its footer points
+		// the user to the separate reply) and signal the caller to send it.
+		w.finalize(state, "")
+		return false
+	}
+	return w.finalize(state, answer)
+}
+
+// finalize sets the card's terminal state and optional inline answer, then
+// pushes one update. Returns true when a non-empty answer was merged into the
+// card. The boolean is only consulted by FinalizeWithAnswer; Finalize ignores it.
+func (w *compactProgressWriter) finalize(state ProgressCardState, answer string) bool {
 	if !w.enabled || w.failed || w.style != progressStyleCard || !w.usePayload || w.handle == nil {
 		return false
 	}
 	if state == "" {
 		state = ProgressCardStateCompleted
 	}
-	if w.state == state {
+	answer = strings.TrimSpace(answer)
+	if w.state == state && w.answer == answer {
 		return true
 	}
 	w.state = state
-	w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
-	if w.content == "" || w.content == w.lastSent {
-		return w.content != ""
-	}
-	callCtx, cancel := w.withAPITimeout()
-	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
-	cancel()
-	if err != nil {
-		slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
-		w.failed = true
+	w.answer = answer
+	content := BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state, w.answer)
+	if content == "" {
 		return false
 	}
-	w.lastSent = w.content
+	if content != w.lastSent {
+		callCtx, cancel := w.withAPITimeout()
+		err := w.updater.UpdateMessage(callCtx, w.handle, content)
+		cancel()
+		if err != nil {
+			slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
+			w.failed = true
+			return false
+		}
+		w.content = content
+		w.lastSent = content
+	}
 	return true
 }
 

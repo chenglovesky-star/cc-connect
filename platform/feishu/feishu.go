@@ -1981,7 +1981,9 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			if label == "" {
 				// label may be in property.text.property.content
 				var textElem struct {
-					Property struct{ Content string `json:"content"` } `json:"property"`
+					Property struct {
+						Content string `json:"content"`
+					} `json:"property"`
 				}
 				if json.Unmarshal(elem.Property.Text, &textElem) == nil {
 					label = textElem.Property.Content
@@ -3572,6 +3574,15 @@ func renderProgressEntryElement(item core.ProgressCardEntry, lang string) map[st
 	}
 }
 
+// progressPanelTitle is the header shown on the collapsible panel that holds the
+// folded execution process in a merged (answer + process) card.
+func progressPanelTitle(steps int, lang string) string {
+	if isZhLikeProgressLang(lang) {
+		return fmt.Sprintf("🔧 执行过程（%d 步）", steps)
+	}
+	return fmt.Sprintf("🔧 Process · %d steps", steps)
+}
+
 func buildProgressCardJSONFromPayload(payload *core.ProgressCardPayload) string {
 	items := normalizeProgressItems(payload)
 	if len(items) == 0 {
@@ -3580,14 +3591,16 @@ func buildProgressCardJSONFromPayload(payload *core.ProgressCardPayload) string 
 
 	agent := progressAgentLabel(payload.Agent)
 	title, template, footer := progressStateMeta(payload.State, payload.Lang, agent)
+	answer := strings.TrimSpace(payload.Answer)
 
-	elements := make([]map[string]any, 0, len(items)+3)
+	// Build the process entries (thinking / tool calls), separated by rules.
+	process := make([]map[string]any, 0, len(items)+3)
 	if payload.Truncated {
 		truncatedText := "Showing latest updates only."
 		if isZhLikeProgressLang(payload.Lang) {
 			truncatedText = "仅显示最近更新。"
 		}
-		elements = append(elements, map[string]any{
+		process = append(process, map[string]any{
 			"tag": "div",
 			"text": map[string]any{
 				"tag":        "plain_text",
@@ -3596,26 +3609,50 @@ func buildProgressCardJSONFromPayload(payload *core.ProgressCardPayload) string 
 				"text_color": "grey",
 			},
 		})
-		elements = append(elements, map[string]any{"tag": "hr"})
+		process = append(process, map[string]any{"tag": "hr"})
 	}
-
 	for i, item := range items {
-		elements = append(elements, renderProgressEntryElement(item, payload.Lang))
+		process = append(process, renderProgressEntryElement(item, payload.Lang))
 		if i < len(items)-1 {
-			elements = append(elements, map[string]any{"tag": "hr"})
+			process = append(process, map[string]any{"tag": "hr"})
 		}
 	}
-	if footer != "" {
-		elements = append(elements, map[string]any{"tag": "hr"})
+
+	var elements []map[string]any
+	if answer != "" {
+		// Merged card: final answer as the body, process folded into a panel
+		// (expanded while running, auto-collapsed once the turn finishes). The
+		// "see next message" footer is dropped — the answer is right here.
 		elements = append(elements, map[string]any{
-			"tag": "div",
-			"text": map[string]any{
-				"tag":        "plain_text",
-				"content":    footer,
-				"text_size":  "notation",
-				"text_color": "grey",
-			},
+			"tag":     "markdown",
+			"content": preprocessFeishuMarkdown(sanitizeMarkdownURLs(answer)),
 		})
+		elements = append(elements, map[string]any{
+			"tag":      "collapsible_panel",
+			"expanded": payload.State == core.ProgressCardStateRunning,
+			"header": map[string]any{
+				"title": map[string]any{
+					"tag":     "plain_text",
+					"content": progressPanelTitle(len(items), payload.Lang),
+				},
+			},
+			"elements": process,
+		})
+	} else {
+		// No answer yet (streaming) or nothing to merge: show process inline.
+		elements = process
+		if footer != "" {
+			elements = append(elements, map[string]any{"tag": "hr"})
+			elements = append(elements, map[string]any{
+				"tag": "div",
+				"text": map[string]any{
+					"tag":        "plain_text",
+					"content":    footer,
+					"text_size":  "notation",
+					"text_color": "grey",
+				},
+			})
+		}
 	}
 
 	card := map[string]any{

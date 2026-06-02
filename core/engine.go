@@ -630,7 +630,6 @@ func (e *Engine) SetSkipGit(skipGit bool) {
 	e.skipGit = skipGit
 }
 
-
 // SetInjectSender controls whether sender identity (platform and user ID) is
 // prepended to each message before forwarding it to the agent. When enabled,
 // the agent receives a preamble line like:
@@ -3631,7 +3630,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.markStopped()
 			gracePeriod := 10 * time.Second
 			graceTimer := time.NewTimer(gracePeriod)
-			graceLoop:
+		graceLoop:
 			for {
 				select {
 				case evt, ok := <-state.agentSession.Events():
@@ -4124,7 +4123,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventResult:
-			cp.Finalize(ProgressCardStateCompleted)
+			// Progress card is finalized later, after the final answer is ready,
+			// so it can be merged into the same card (see mergedIntoCard below).
 			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
 			// to not be persisted to disk, breaking session resume on next startup.
@@ -4256,8 +4256,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			replyStart := time.Now()
 
-			// --- StreamingCard path ---
-			if streamCard != nil && !streamCard.Failed() {
+			// Finalize the progress card now that the answer is ready. On
+			// platforms that support it (Feishu card mode), merge the answer
+			// into the same card -- process folds into a collapsible panel and
+			// the answer becomes the body, so no separate reply is sent. When
+			// merging is unavailable or the answer is too large, the card is
+			// finalized without it and we fall through to the normal send paths
+			// below. Silent replies just terminate the card.
+			mergedIntoCard := false
+			if isSilent {
+				cp.Finalize(ProgressCardStateCompleted)
+			} else {
+				mergedIntoCard = cp.FinalizeWithAnswer(ProgressCardStateCompleted, fullResponse)
+			}
+
+			// --- Merged progress-card path: answer already lives in the card ---
+			if mergedIntoCard {
+				sp.discard()
+				slog.Debug("EventResult: merged final answer into progress card", "response_len", len(fullResponse))
+				// --- StreamingCard path ---
+			} else if streamCard != nil && !streamCard.Failed() {
 				sp.finish("") // cleanup preview (should be no-op if card was active)
 				// Build final card content with full response
 				finalContent := buildCardContent(cardThinkingText, cardToolCalls, fullResponse)

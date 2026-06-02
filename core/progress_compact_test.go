@@ -150,7 +150,7 @@ func TestBuildAndParseProgressCardPayloadV2(t *testing.T) {
 	payload := BuildProgressCardPayloadV2([]ProgressCardEntry{
 		{Kind: ProgressEntryThinking, Text: " plan "},
 		{Kind: ProgressEntryToolUse, Tool: "Bash", Text: "pwd"},
-	}, false, "Codex", LangChinese, ProgressCardStateRunning)
+	}, false, "Codex", LangChinese, ProgressCardStateRunning, "")
 	if payload == "" {
 		t.Fatal("BuildProgressCardPayloadV2 returned empty string")
 	}
@@ -176,6 +176,28 @@ func TestBuildAndParseProgressCardPayloadV2(t *testing.T) {
 	}
 	if parsed.Items[1].Kind != ProgressEntryToolUse || parsed.Items[1].Tool != "Bash" {
 		t.Fatalf("items[1] = %#v, want tool_use/Bash", parsed.Items[1])
+	}
+	// A running payload built without an answer must not carry one.
+	if parsed.Answer != "" {
+		t.Fatalf("answer = %q, want empty for streaming payload", parsed.Answer)
+	}
+}
+
+func TestProgressCardPayloadV2_AnswerRoundTrip(t *testing.T) {
+	items := []ProgressCardEntry{
+		{Kind: ProgressEntryToolUse, Tool: "Bash", Text: "pwd"},
+	}
+	payload := BuildProgressCardPayloadV2(items, false, "Codex", LangChinese, ProgressCardStateCompleted, "  final answer  ")
+	parsed, ok := ParseProgressCardPayload(payload)
+	if !ok {
+		t.Fatalf("ParseProgressCardPayload should succeed, payload=%q", payload)
+	}
+	// Answer is trimmed and preserved so the platform can merge it into the card.
+	if parsed.Answer != "final answer" {
+		t.Fatalf("answer = %q, want %q", parsed.Answer, "final answer")
+	}
+	if parsed.State != ProgressCardStateCompleted {
+		t.Fatalf("state = %q, want %q", parsed.State, ProgressCardStateCompleted)
 	}
 }
 
