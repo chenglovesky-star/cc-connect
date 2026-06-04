@@ -3583,14 +3583,57 @@ func progressPanelTitle(steps int, lang string) string {
 	return fmt.Sprintf("🔧 Process · %d steps", steps)
 }
 
+// buildRunningPlaceholderCardJSON renders a minimal "still running" card for
+// the heartbeat phase when no process items have been revealed yet. Shows the
+// agent name, running state, and elapsed seconds in the card header.
+func buildRunningPlaceholderCardJSON(payload *core.ProgressCardPayload) string {
+	agent := progressAgentLabel(payload.Agent)
+	title, template, _ := progressStateMeta(payload.State, payload.Lang, agent)
+	if payload.SecondsElapsed > 0 {
+		title = fmt.Sprintf("%s (%ds)", title, payload.SecondsElapsed)
+	}
+	placeholderText := "⏳"
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+			"template": template,
+		},
+		"body": map[string]any{
+			"elements": []map[string]any{
+				{
+					"tag": "div",
+					"text": map[string]any{
+						"tag":        "plain_text",
+						"content":    placeholderText,
+						"text_size":  "normal",
+						"text_color": "grey",
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
+}
+
 func buildProgressCardJSONFromPayload(payload *core.ProgressCardPayload) string {
 	items := normalizeProgressItems(payload)
 	if len(items) == 0 {
+		// Heartbeat-only card: no items yet but the turn is running.
+		// Show a titled card with elapsed time so users know the agent is alive.
+		if payload.State == core.ProgressCardStateRunning {
+			return buildRunningPlaceholderCardJSON(payload)
+		}
 		return buildCardJSON(" ")
 	}
 
 	agent := progressAgentLabel(payload.Agent)
 	title, template, footer := progressStateMeta(payload.State, payload.Lang, agent)
+	if payload.State == core.ProgressCardStateRunning && payload.SecondsElapsed > 0 {
+		title = fmt.Sprintf("%s (%ds)", title, payload.SecondsElapsed)
+	}
 	answer := strings.TrimSpace(payload.Answer)
 
 	// Build the process entries (thinking / tool calls), separated by rules.

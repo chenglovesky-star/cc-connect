@@ -68,6 +68,10 @@ type ProgressCardPayload struct {
 	// collapsed, answer shown as the body). Empty during streaming; set when the
 	// turn completes. Platforms that don't support merging ignore it.
 	Answer string `json:"answer,omitempty"`
+	// SecondsElapsed is set by heartbeat ticks while the turn is still running.
+	// It lets the card renderer show elapsed time without revealing intermediate
+	// content. Zero when unused.
+	SecondsElapsed int `json:"elapsed,omitempty"`
 }
 
 // BuildProgressCardPayload encodes progress entries into a transport string.
@@ -139,6 +143,24 @@ func BuildProgressCardPayloadV2(items []ProgressCardEntry, truncated bool, agent
 	return ProgressCardPayloadPrefix + string(b)
 }
 
+// buildHeartbeatPayload encodes a minimal running-state payload with no items
+// and an elapsed-seconds counter. Used for the initial card send and periodic
+// heartbeat ticks so the card shows liveness without revealing intermediate content.
+func buildHeartbeatPayload(agentName string, lang Language, elapsedSecs int) string {
+	payload := ProgressCardPayload{
+		Version:        2,
+		Agent:          agentName,
+		Lang:           string(lang),
+		State:          ProgressCardStateRunning,
+		SecondsElapsed: elapsedSecs,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return ProgressCardPayloadPrefix + string(b)
+}
+
 // ParseProgressCardPayload decodes a structured progress payload.
 func ParseProgressCardPayload(content string) (*ProgressCardPayload, bool) {
 	if !strings.HasPrefix(content, ProgressCardPayloadPrefix) {
@@ -178,7 +200,11 @@ func ParseProgressCardPayload(content string) (*ProgressCardPayload, bool) {
 		}
 	}
 	if len(items) == 0 && len(legacy) == 0 {
-		return nil, false
+		// Allow state-only payloads (heartbeat ticks carry running state and
+		// elapsed seconds but no items yet). Reject truly empty/garbage payloads.
+		if payload.State == "" {
+			return nil, false
+		}
 	}
 	if payload.State == "" {
 		payload.State = ProgressCardStateRunning
@@ -240,6 +266,14 @@ type compactProgressWriter struct {
 	// Throttle message edits to avoid platform rate limits (e.g. Discord ~5 edits/5s).
 	minUpdateInterval time.Duration
 	lastUpdateAt      time.Time
+
+	// Heartbeat: keeps the card alive during long silent phases (no tool calls).
+	// The goroutine sends a minimal elapsed-time update every heartbeatInterval
+	// so users can tell the agent is still working. stopHB cancels the goroutine;
+	// hbDone is closed when it exits (ensures finalize doesn't race with it).
+	startedAt time.Time
+	stopHB    context.CancelFunc
+	hbDone    chan struct{}
 }
 
 func normalizeProgressStyle(style string) string {
@@ -434,16 +468,46 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		}
 		w.truncated = truncated
 		if w.usePayload {
-			w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state, "")
-			if w.content == "" {
-				slog.Warn("progress writer: failed to build structured payload", "platform", w.platform.Name())
-				w.failed = true
-				return false
+			// Heartbeat mode: send an initial empty card on the first item, then
+			// only buffer subsequent items. A background goroutine (startHeartbeat)
+			// sends periodic elapsed-time updates so the card doesn't look frozen.
+			// All buffered items are revealed in one shot by FinalizeWithAnswer.
+			if w.handle == nil {
+				initial := buildHeartbeatPayload(w.agentName, w.lang, 0)
+				if initial == "" {
+					w.failed = true
+					return false
+				}
+				if w.starter != nil {
+					callCtx, cancel := w.withAPITimeout()
+					handle, err := w.starter.SendPreviewStart(callCtx, w.replyCtx, initial)
+					cancel()
+					if err != nil || handle == nil {
+						slog.Warn("progress writer: SendPreviewStart failed", "platform", w.platform.Name(), "style", w.style, "error", err, "handle_nil", handle == nil)
+						w.failed = true
+						return false
+					}
+					w.handle = handle
+				} else {
+					callCtx, cancel := w.withAPITimeout()
+					err := w.platform.Send(callCtx, w.replyCtx, initial)
+					cancel()
+					if err != nil {
+						slog.Warn("progress writer: initial Send failed", "platform", w.platform.Name(), "style", w.style, "error", err)
+						w.failed = true
+						return false
+					}
+					w.handle = w.replyCtx
+				}
+				w.lastSent = initial
+				w.lastUpdateAt = time.Now()
+				w.startHeartbeat()
 			}
-		} else {
-			w.content = renderCardProgressMarkdownFallback(w.entries, truncated)
-			w.content = trimCompactProgressText(w.content, compactProgressMaxChars)
+			// Subsequent items: buffered only; heartbeat handles liveness.
+			return true
 		}
+		w.content = renderCardProgressMarkdownFallback(w.entries, truncated)
+		w.content = trimCompactProgressText(w.content, compactProgressMaxChars)
 	default:
 		if w.content == "" {
 			w.content = fallback
@@ -545,6 +609,9 @@ func (w *compactProgressWriter) finalize(state ProgressCardState, answer string)
 	if !w.enabled || w.failed || w.style != progressStyleCard || !w.usePayload || w.handle == nil {
 		return false
 	}
+	// Stop heartbeat goroutine and wait for it to exit before pushing the final
+	// update. This prevents the last heartbeat tick from overwriting the answer.
+	w.stopHeartbeat()
 	if state == "" {
 		state = ProgressCardStateCompleted
 	}
@@ -571,6 +638,59 @@ func (w *compactProgressWriter) finalize(state ProgressCardState, answer string)
 		w.lastSent = content
 	}
 	return true
+}
+
+// heartbeatInterval is how often the heartbeat goroutine updates the card with
+// elapsed time when no other content updates are happening.
+const heartbeatInterval = 20 * time.Second
+
+// startHeartbeat launches a goroutine that updates the card every
+// heartbeatInterval with elapsed seconds so the card doesn't look frozen during
+// long silent phases (e.g. extended thinking without tool calls). The goroutine
+// exits when stopHB is called (in finalize) or when the parent context is done.
+func (w *compactProgressWriter) startHeartbeat() {
+	ctx, cancel := context.WithCancel(w.ctx)
+	w.stopHB = cancel
+	w.startedAt = time.Now()
+	w.hbDone = make(chan struct{})
+	go func() {
+		defer close(w.hbDone)
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				elapsed := int(time.Since(w.startedAt).Seconds())
+				content := buildHeartbeatPayload(w.agentName, w.lang, elapsed)
+				if content == "" {
+					continue
+				}
+				// Use heartbeat ctx so cancellation via stopHB aborts in-flight calls.
+				callCtx, callCancel := context.WithTimeout(ctx, compactProgressAPITimeout)
+				_ = w.updater.UpdateMessage(callCtx, w.handle, content)
+				callCancel()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// stopHeartbeat cancels the heartbeat goroutine and waits for it to exit so
+// finalize can safely call UpdateMessage without racing the last heartbeat tick.
+func (w *compactProgressWriter) stopHeartbeat() {
+	if w.stopHB == nil {
+		return
+	}
+	w.stopHB()
+	w.stopHB = nil
+	if w.hbDone != nil {
+		select {
+		case <-w.hbDone:
+		case <-time.After(compactProgressAPITimeout + time.Second):
+		}
+		w.hbDone = nil
+	}
 }
 
 func (w *compactProgressWriter) withAPITimeout() (context.Context, context.CancelFunc) {

@@ -1642,6 +1642,7 @@ func TestProcessInteractiveEvents_CardProgressUsesStructuredPayloadWhenSupported
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m3", time.Now(), nil, nil, state.replyCtx)
 
+	// Heartbeat mode: initial card has no items; all items revealed in one shot at Finalize.
 	starts := p.getPreviewStarts()
 	if len(starts) != 1 {
 		t.Fatalf("preview starts = %d, want 1", len(starts))
@@ -1653,37 +1654,33 @@ func TestProcessInteractiveEvents_CardProgressUsesStructuredPayloadWhenSupported
 	if !ok {
 		t.Fatalf("start preview should parse as structured payload, got %q", starts[0])
 	}
-	if len(startPayload.Items) != 1 {
-		t.Fatalf("start payload items = %d, want 1", len(startPayload.Items))
-	}
-	if startPayload.Items[0].Kind != ProgressEntryThinking {
-		t.Fatalf("start payload kind = %q, want %q", startPayload.Items[0].Kind, ProgressEntryThinking)
+	if len(startPayload.Items) != 0 {
+		t.Fatalf("initial heartbeat payload should have no items, got %d", len(startPayload.Items))
 	}
 	if startPayload.State != ProgressCardStateRunning {
 		t.Fatalf("start payload state = %q, want %q", startPayload.State, ProgressCardStateRunning)
 	}
 
+	// No intermediate edits during processing; only one final edit from FinalizeWithAnswer.
 	edits := p.getPreviewEdits()
-	if len(edits) != 2 {
-		t.Fatalf("preview edits = %d, want 2", len(edits))
+	if len(edits) != 1 {
+		t.Fatalf("preview edits = %d, want 1 (final only)", len(edits))
 	}
-	updatePayload, ok := ParseProgressCardPayload(edits[0])
+	finalPayload, ok := ParseProgressCardPayload(edits[0])
 	if !ok {
-		t.Fatalf("update preview should parse as structured payload, got %q", edits[0])
-	}
-	if len(updatePayload.Items) != 2 {
-		t.Fatalf("update payload items = %d, want 2", len(updatePayload.Items))
-	}
-	if !strings.Contains(updatePayload.Items[1].Text, "echo hi") {
-		t.Fatalf("second payload item should contain tool command, got %q", updatePayload.Items[1].Text)
-	}
-
-	finalPayload, ok := ParseProgressCardPayload(edits[1])
-	if !ok {
-		t.Fatalf("final preview should parse as structured payload, got %q", edits[1])
+		t.Fatalf("final preview should parse as structured payload, got %q", edits[0])
 	}
 	if finalPayload.State != ProgressCardStateCompleted {
 		t.Fatalf("final payload state = %q, want %q", finalPayload.State, ProgressCardStateCompleted)
+	}
+	if len(finalPayload.Items) < 2 {
+		t.Fatalf("final payload items = %d, want at least 2 (thinking + tool)", len(finalPayload.Items))
+	}
+	if finalPayload.Items[0].Kind != ProgressEntryThinking {
+		t.Fatalf("first item kind = %q, want %q", finalPayload.Items[0].Kind, ProgressEntryThinking)
+	}
+	if !strings.Contains(finalPayload.Items[1].Text, "echo hi") {
+		t.Fatalf("second item should contain tool command, got %q", finalPayload.Items[1].Text)
 	}
 }
 
@@ -1717,12 +1714,22 @@ func TestProcessInteractiveEvents_RichCardShowsThinkingContent(t *testing.T) {
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-thinking", time.Now(), nil, nil, state.replyCtx)
 
+	// Heartbeat mode: initial card is empty; thinking content appears in the final edit.
 	starts := p.getPreviewStarts()
 	if len(starts) != 1 {
 		t.Fatalf("preview starts = %d, want 1", len(starts))
 	}
-	if !strings.Contains(starts[0], "Inspecting event routing") {
-		t.Fatalf("rich card start should contain thinking content, got %q", starts[0])
+	startPayload, ok := ParseProgressCardPayload(starts[0])
+	if !ok || len(startPayload.Items) != 0 {
+		t.Fatalf("initial heartbeat payload should have no items, got starts[0]=%q", starts[0])
+	}
+	edits := p.getPreviewEdits()
+	if len(edits) == 0 {
+		t.Fatal("expected at least one edit after turn completes")
+	}
+	allContent := strings.Join(append(starts, edits...), "\n")
+	if !strings.Contains(allContent, "Inspecting event routing") {
+		t.Fatalf("rich card (start+edits) should contain thinking content, got %q", allContent)
 	}
 }
 

@@ -230,18 +230,36 @@ func TestCompactProgressWriter_AppliesTransformToCardPayloadEntries(t *testing.T
 		t.Fatal("AppendStructured() = false, want true")
 	}
 
+	// Heartbeat mode: the initial card is sent with no items so the user sees
+	// a "running" placeholder immediately. Items are revealed on Finalize.
 	starts := p.getPreviewStarts()
 	if len(starts) != 1 {
 		t.Fatalf("preview starts = %d, want 1", len(starts))
 	}
-	payload, ok := ParseProgressCardPayload(starts[0])
+	startPayload, ok := ParseProgressCardPayload(starts[0])
 	if !ok {
 		t.Fatalf("ParseProgressCardPayload(%q) failed", starts[0])
 	}
-	if len(payload.Items) != 1 {
-		t.Fatalf("payload items = %d, want 1", len(payload.Items))
+	if len(startPayload.Items) != 0 {
+		t.Fatalf("initial heartbeat payload should have no items, got %d", len(startPayload.Items))
 	}
-	if got := payload.Items[0].Text; got != "Inspect 📄 `src/app.ts:42`" {
+
+	// After Finalize the buffered item (with transformed text) must appear.
+	if !w.Finalize(ProgressCardStateCompleted) {
+		t.Fatal("Finalize() = false, want true")
+	}
+	edits := p.getPreviewEdits()
+	if len(edits) == 0 {
+		t.Fatal("expected at least one edit after Finalize")
+	}
+	finalPayload, ok := ParseProgressCardPayload(edits[len(edits)-1])
+	if !ok {
+		t.Fatalf("final edit should be a valid payload, got %q", edits[len(edits)-1])
+	}
+	if len(finalPayload.Items) != 1 {
+		t.Fatalf("final payload items = %d, want 1", len(finalPayload.Items))
+	}
+	if got := finalPayload.Items[0].Text; got != "Inspect 📄 `src/app.ts:42`" {
 		t.Fatalf("payload item text = %q, want transformed text", got)
 	}
 }
@@ -266,30 +284,38 @@ func TestCompactProgressWriter_ThrottlesRapidUpdates(t *testing.T) {
 	}
 	w := newCompactProgressWriter(context.Background(), p, "ctx", "cc", LangEnglish, nil)
 
+	// Heartbeat mode: first item sends an initial empty card (no items visible).
 	w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryThinking, Text: "step 1"}, "step 1")
 	if len(p.getPreviewStarts()) != 1 {
-		t.Fatal("first update should create the preview message")
+		t.Fatal("first AppendStructured should create the preview message")
+	}
+	if len(p.getPreviewEdits()) != 0 {
+		t.Fatal("no edits expected after first item in heartbeat mode")
 	}
 
+	// Subsequent items are buffered; no UpdateMessage calls at all.
 	w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryToolUse, Tool: "Bash", Text: "pwd"}, "pwd")
 	w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryToolResult, Tool: "Bash", Text: "ok"}, "ok")
-	editsBeforeThrottle := len(p.getPreviewEdits())
-	if editsBeforeThrottle > 0 {
-		t.Fatalf("rapid updates within throttle window should be skipped, got %d edits", editsBeforeThrottle)
+	if got := len(p.getPreviewEdits()); got != 0 {
+		t.Fatalf("intermediate items should not trigger edits in heartbeat mode, got %d", got)
 	}
 
+	// Even after the throttle window, AppendStructured does not call UpdateMessage.
 	time.Sleep(60 * time.Millisecond)
 	w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryThinking, Text: "step 4"}, "step 4")
-	editsAfterWait := len(p.getPreviewEdits())
-	if editsAfterWait != 1 {
-		t.Fatalf("update after throttle interval should go through, got %d edits", editsAfterWait)
+	if got := len(p.getPreviewEdits()); got != 0 {
+		t.Fatalf("AppendStructured after throttle window should still not edit in heartbeat mode, got %d", got)
 	}
 
+	// Finalize reveals all 4 buffered items in one shot.
 	ok := w.Finalize(ProgressCardStateCompleted)
 	if !ok {
 		t.Fatal("Finalize should succeed")
 	}
 	finalEdits := p.getPreviewEdits()
+	if len(finalEdits) == 0 {
+		t.Fatal("expected at least one edit after Finalize")
+	}
 	last := finalEdits[len(finalEdits)-1]
 	payload, parsed := ParseProgressCardPayload(last)
 	if !parsed {
@@ -321,13 +347,32 @@ func TestCompactProgressWriter_DoesNotTransformToolResults(t *testing.T) {
 		t.Fatal("AppendStructured() = false, want true")
 	}
 
+	// Heartbeat mode: initial card has no items; tool result appears after Finalize.
 	starts := p.getPreviewStarts()
 	if len(starts) != 1 {
 		t.Fatalf("preview starts = %d, want 1", len(starts))
 	}
-	payload, ok := ParseProgressCardPayload(starts[0])
+	startPayload, ok := ParseProgressCardPayload(starts[0])
 	if !ok {
 		t.Fatalf("ParseProgressCardPayload(%q) failed", starts[0])
+	}
+	if len(startPayload.Items) != 0 {
+		t.Fatalf("initial heartbeat payload should have no items, got %d", len(startPayload.Items))
+	}
+
+	if !w.Finalize(ProgressCardStateCompleted) {
+		t.Fatal("Finalize() = false, want true")
+	}
+	edits := p.getPreviewEdits()
+	if len(edits) == 0 {
+		t.Fatal("expected at least one edit after Finalize")
+	}
+	payload, ok := ParseProgressCardPayload(edits[len(edits)-1])
+	if !ok {
+		t.Fatalf("ParseProgressCardPayload(%q) failed", edits[len(edits)-1])
+	}
+	if len(payload.Items) == 0 {
+		t.Fatal("final payload should have items")
 	}
 	if got := payload.Items[0].Text; got != raw {
 		t.Fatalf("tool result text = %q, want raw %q", got, raw)
